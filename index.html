@@ -11,6 +11,11 @@
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="default">
 <meta name="apple-mobile-web-app-title" content="BUT GC-CD">
+<meta name="referrer" content="no-referrer">
+<!-- Content-Security-Policy : la liste des SEULS sites avec lesquels la page a le droit de parler.
+     Si quelqu'un réussissait à glisser du code dans la page, il ne pourrait pas envoyer tes données ailleurs.
+     ⚠️ Si tu changes l'adresse du Worker (API0) ou de Supabase (SB_URL), change-la AUSSI ici. -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net https://cdnjs.cloudflare.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com data:; img-src 'self' data: blob:; connect-src 'self' https://rhmgktetipzrnwoubeyg.supabase.co wss://rhmgktetipzrnwoubeyg.supabase.co https://app-gccd.myf-youssouf91.workers.dev https://cdnjs.cloudflare.com; frame-src blob:; worker-src 'self' blob: https://cdnjs.cloudflare.com; object-src 'none'; base-uri 'none'; form-action 'self'; manifest-src 'self'">
 <meta name="theme-color" content="#f1f2f0">
 <script>/* Thème lu AVANT l'affichage : sinon la page s'afficherait en clair une fraction de seconde */
 (function(){var t='auto';try{t=JSON.parse(localStorage.getItem('gccd_theme'))||'auto'}catch(e){}
@@ -180,7 +185,7 @@ nav a.on{box-shadow:inset 0 3px 0 var(--gold)}
 <div class="sheet-bg" id="sheet"><div class="sheet" id="sheetc"></div></div>
 <div class="offline" id="offline">● Hors ligne</div>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
-<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.119.2/dist/umd/supabase.js" crossorigin="anonymous"></script><!-- version figée : une mise à jour ne peut pas arriver en cachette -->
 <script>
 {
 /* ---------- Stockage (localStorage, avec repli en mémoire) ----------
@@ -217,7 +222,7 @@ let sb=null,sbUser=null,syncMsg='',otpEmail='',pushT=null,syncing=false;
 const localDoc=()=>{const o={};for(const k of SYNC_KEYS){const v=S.get(k,null);if(v!==null)o[k]=v}return o};
 const schedulePush=()=>{if(!sbUser)return;clearTimeout(pushT);pushT=setTimeout(syncNow,1500)};
 // Règle simple : la version la plus récente gagne (dernière modification locale vs cloud)
-const syncNow=async()=>{
+const syncNow=async()=>{if(mfaAttente||adminMfa)return;   // pas de synchro tant que le code de sécurité n'est pas tapé
   if(!sb||!sbUser||syncing)return;if(navigator.onLine===false){syncMsg='Hors ligne · synchro au retour du réseau';return}syncing=true;
   try{
     const {data,error}=await sb.from('user_data').select('data,updated_at').eq('user_id',sbUser.id).maybeSingle();
@@ -240,10 +245,19 @@ const syncNow=async()=>{
 const sbInit=async()=>{
   if(!window.supabase||SB_URL.startsWith('__'))return;
   try{
-    sb=supabase.createClient(SB_URL,SB_KEY,{auth:{persistSession:true,autoRefreshToken:true}});
-    const {data:{session}}=await sb.auth.getSession();sbUser=session?.user||null;
-    sb.auth.onAuthStateChange((ev,s)=>{sbUser=s?.user||null;if(ev==='PASSWORD_RECOVERY'){recovery=true;render()}});
-    if(sbUser){await prendreCompte(sbUser);debutSession(sbUser);syncNow()}
+    const client=supabase.createClient(SB_URL,SB_KEY,{auth:{persistSession:true,autoRefreshToken:true}});
+    // La connexion est gardée sur l'appareil. Si le jeton a expiré et qu'il n'y a pas de réseau (métro, RER…),
+    // Supabase ne peut pas le renouveler tout de suite : on NE déconnecte PAS, on garde la session et on réessaie plus tard.
+    let session=null,erreur=null;
+    try{const r=await client.auth.getSession();session=r.data.session;erreur=r.error}catch(e){erreur=e}
+    const st=sessionStockee();
+    sbUser=session?.user||((erreur||navigator.onLine===false)&&st?.user)||null;
+    sb=client;   // « sb » n'est prêt qu'APRÈS la lecture de la session (sinon l'écran de connexion clignote)
+    sb.auth.onAuthStateChange((ev,s)=>{
+      if(s?.user)sbUser=s.user;
+      else if(ev==='SIGNED_OUT'){sbUser=null;render()}   // vraie déconnexion (voulue, ou session vraiment expirée)
+      if(ev==='PASSWORD_RECOVERY'){recovery=true;render()}});
+    if(sbUser){if(await besoinCode())mfaAttente=true;else{await prendreCompte(sbUser);debutSession(sbUser);syncNow()}}
     render();
   }catch(e){sb=null}
 };
@@ -252,11 +266,15 @@ document.addEventListener('visibilitychange',()=>{if(document.visibilityState===
 
 // Connexion par e-mail + mot de passe (aucun e-mail envoyé : "Confirm email" est désactivé dans Supabase)
 /* ---------- Connexion obligatoire + mots de passe ---------- */
-let recovery=false,oubli=false,isAdmin=null;
+let recovery=false,oubli=false,isAdmin=null,mfaAttente=false,adminMfa=false,mfaInscr=null;
+// La session rangée sur l'appareil par Supabase (clé « sb-<projet>-auth-token » : celle de CE projet, pas d'une autre app du même site)
+const sessionStockee=()=>{try{const ref=(SB_URL.match(/^https:\/\/([^.]+)\./)||[])[1];const v=ref&&localStorage.getItem(`sb-${ref}-auth-token`);return v?JSON.parse(v):null}catch(e){return null}};
+// Retour du réseau : on renouvelle le jeton, puis on synchronise
+if(typeof window!=='undefined')window.addEventListener('online',()=>{if(sb)sb.auth.getSession().then(()=>{syncNow();chargerAnnonces()}).catch(()=>{})});
 const sessionLocale=()=>{try{const ref=(SB_URL.match(/^https:\/\/([^.]+)\./)||[])[1];return !!ref&&localStorage.getItem(`sb-${ref}-auth-token`)!==null}catch(e){return false}};
 const sbPret=()=>typeof window!=='undefined'&&!!window.supabase&&!SB_URL.startsWith('__');
 // Tant qu'on n'est pas connecté, on n'affiche que l'écran de connexion
-const doitSeConnecter=()=>sbPret()&&(recovery||(sb?!sbUser:!sessionLocale()));
+const doitSeConnecter=()=>sbPret()&&(recovery||mfaAttente||(sb?!sbUser:!sessionLocale()));
 // Efface les données d'un compte sur CET appareil (déconnexion ou changement de compte)
 const viderLocal=async()=>{for(const k of [...SYNC_KEYS,'_mod','_sync','_admin','annonces','edtInfos','pomo','profChat','profDoc','biblioCache','edtf','edtMaj','edtPromo','edtChang'])S.raw(k,null);try{await tx('readwrite',s=>s.clear())}catch(e){memPdf.length=0}};
 const prendreCompte=async user=>{const prev=S.get('_uid',null);if(prev&&prev!==user.id)await viderLocal();S.raw('_uid',user.id)};
@@ -267,8 +285,9 @@ const vLogin=()=>{const tete=(t,st)=>`<div class="login">${LOGO_SVG}<h1 style="m
   <div class="card"><form class="f" data-f="signup" style="grid-template-columns:1fr">
    <label class="lab">Ton prénom<input name="prenom" autocomplete="given-name" placeholder="Ex : Sami" required></label>
    <label class="lab">Ton adresse e-mail<input name="email" type="email" autocomplete="email" placeholder="ton@email.fr" required></label>
-   <label class="lab">Choisis un mot de passe<input name="pw" type="password" autocomplete="new-password" minlength="8" placeholder="8 caractères minimum" required></label>
-   <label class="lab">Retape-le pour vérifier<input name="pw2" type="password" autocomplete="new-password" minlength="8" placeholder="Le même mot de passe" required></label>
+   <label class="lab">Code de la classe<input name="code" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Donné par l'admin de l'app" required></label>
+   <label class="lab">Choisis un mot de passe<input name="pw" type="password" autocomplete="new-password" minlength="10" placeholder="10 caractères minimum" required></label>
+   <label class="lab">Retape-le pour vérifier<input name="pw2" type="password" autocomplete="new-password" minlength="10" placeholder="Le même mot de passe" required></label>
    ${oeil}<button>Créer mon compte</button></form></div>
   <div class="bascule">Tu as déjà un compte ?<button class="ghost" data-auth="connexion">Se connecter</button></div></div>`;
   if(oubli==='oubli')return tete('Mot de passe <b>oublié</b>','On t\'envoie un lien pour en choisir un nouveau')+`
@@ -283,23 +302,76 @@ const vLogin=()=>{const tete=(t,st)=>`<div class="login">${LOGO_SVG}<h1 style="m
    <p style="margin:12px 0 0;text-align:center"><a href="#" data-auth="oubli" style="color:var(--cy)">Mot de passe oublié ?</a></p></div>
   <div class="bascule">Première fois sur l'app ?<button data-auth="inscription">Créer un compte</button></div>
   <p class="m" style="color:var(--mute);font-size:13px;text-align:center;margin-top:16px">Tes données sont privées : personne d'autre ne peut les voir.</p></div>`};
+// Écran « Code de sécurité » : la double authentification est activée sur ce compte
+const vCodeMfa=()=>`<div class="login">${LOGO_SVG}<h1 style="margin-top:18px">Code de <b>sécurité</b></h1><p class="sub">Ouvre ton appli d'authentification et tape le code à 6 chiffres</p>
+  <div class="card"><form class="f" data-f="mfacode" style="grid-template-columns:1fr"><input name="code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" placeholder="123456" required style="font-size:24px;letter-spacing:8px;text-align:center"><button>Valider</button></form>
+  <p class="m" style="color:var(--mute);font-size:13px;margin:12px 0 0">Téléphone perdu ? Demande à l'admin de l'app de retirer la double authentification de ton compte.</p></div>
+  <div class="bascule"><button class="ghost" data-logout>← Se déconnecter</button></div></div>`;
 const vNouveauMdp=()=>`<div class="login">${LOGO_SVG}<h1 style="margin-top:18px">Nouveau <b>mot de passe</b></h1><p class="sub">Choisis ton nouveau mot de passe</p>
-  <div class="card"><form class="f" data-f="newpw" style="grid-template-columns:1fr"><input name="pw" type="password" autocomplete="new-password" minlength="8" placeholder="Nouveau mot de passe" required><input name="pw2" type="password" autocomplete="new-password" minlength="8" placeholder="Confirme-le" required><button>Enregistrer</button></form></div></div>`;
+  <div class="card"><form class="f" data-f="newpw" style="grid-template-columns:1fr"><input name="pw" type="password" autocomplete="new-password" minlength="10" placeholder="Nouveau mot de passe" required><input name="pw2" type="password" autocomplete="new-password" minlength="10" placeholder="Confirme-le" required><button>Enregistrer</button></form></div></div>`;
 const changerMdp=async(pw,pw2)=>{
   if(pw!==pw2){toast('Les deux mots de passe sont différents');return false}
+  if(pw.length<10){toast('Mot de passe : 10 caractères minimum');return false}
   const {error}=await sb.auth.updateUser({password:pw});
   if(error){toast('Erreur : '+error.message);return false}
   toast('Mot de passe changé ✓');return true;
 };
-const securiteCard=()=>!sbUser?'':`<div class="card" style="margin-bottom:16px"><h2>Sécurité 🔐</h2><form class="f" data-f="chpw" style="grid-template-columns:1fr"><input name="pw" type="password" autocomplete="new-password" minlength="8" placeholder="Nouveau mot de passe" required><input name="pw2" type="password" autocomplete="new-password" minlength="8" placeholder="Confirme-le" required><button>Changer le mot de passe</button></form></div>`;
+const securiteCard=()=>!sbUser?'':`<div class="card" style="margin-bottom:16px"><h2>Sécurité 🔐</h2><form class="f" data-f="chpw" style="grid-template-columns:1fr"><input name="pw" type="password" autocomplete="new-password" minlength="10" placeholder="Nouveau mot de passe" required><input name="pw2" type="password" autocomplete="new-password" minlength="10" placeholder="Confirme-le" required><button>Changer le mot de passe</button></form>
+  <div style="border-top:1px solid var(--line);margin-top:16px;padding-top:14px">${mfaCorps(false)}</div>
+  <div style="border-top:1px solid var(--line);margin-top:16px;padding-top:14px"><button class="ghost" data-logoutall>Se déconnecter de tous les appareils</button>
+  <p class="m" style="color:var(--mute);font-size:13px;margin:8px 0 0">À faire si tu as perdu un téléphone ou si tu penses que quelqu'un connaît ton mot de passe (change-le aussi).</p></div></div>`;
+/* ---------- Double authentification (TOTP) ----------
+   En plus du mot de passe, un code à 6 chiffres qui change toutes les 30 secondes, donné par une appli
+   (Google Authenticator, Microsoft Authenticator, l'app « Mots de passe » de l'iPhone…). Un mot de passe volé ne suffit plus. */
+let mfaEtat=null;   // {actif, id} : lu dans Supabase au premier affichage
+const chargerMfa=async()=>{if(chargerMfa.enCours)return;chargerMfa.enCours=true;
+  try{const {data}=await sb.auth.mfa.listFactors();const f=(data.totp||[])[0];mfaEtat={actif:!!f,id:f?.id}}catch(e){mfaEtat={actif:false}}
+  chargerMfa.enCours=false;render()};
+const mfaCorps=admin=>{
+  if(!sb||!sbUser)return '';
+  if(!mfaEtat){chargerMfa();return '<h3 style="margin:0 0 6px;font-size:16px">Double authentification</h3><p class="m" style="color:var(--mute)">Chargement…</p>'}
+  if(mfaInscr)return `<h3 style="margin:0 0 6px;font-size:16px">Activer la double authentification</h3>
+   <ol style="padding-left:20px;margin:0 0 10px;font-size:14px"><li>Ouvre ton appli d'authentification (Google Authenticator, Microsoft Authenticator, Mots de passe de l'iPhone…).</li><li>Ajoute un compte en scannant ce QR code. Sur le même téléphone : copie plutôt la clé.</li><li>Tape le code à 6 chiffres qu'elle affiche.</li></ol>
+   <div style="text-align:center"><img src="${esc(mfaInscr.qr)}" alt="QR code à scanner" width="180" height="180" style="background:#fff;padding:8px;border-radius:10px"></div>
+   <p class="m" style="font-size:13px;word-break:break-all;margin:8px 0">Clé : <code>${esc(mfaInscr.secret)}</code></p>
+   <form class="f" data-f="mfaactiver" style="grid-template-columns:1fr"><input name="code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" placeholder="Code à 6 chiffres" required><button>Activer</button></form>
+   <button class="ghost" data-mfaannule style="margin-top:8px">Annuler</button>`;
+  if(mfaEtat.actif)return `<h3 style="margin:0 0 6px;font-size:16px">Double authentification ✅</h3><p class="m" style="color:var(--mute);margin:0 0 10px">Activée : à chaque connexion, l'app te demande aussi le code de ton appli.</p>${admin?'':'<button class="ghost" data-mfaoff>Désactiver</button>'}`;
+  return `<h3 style="margin:0 0 6px;font-size:16px">Double authentification</h3><p class="m" style="color:var(--mute);margin:0 0 10px">${admin?'Obligatoire pour le compte admin. ':''}En plus du mot de passe, un code à 6 chiffres donné par une appli sur ton téléphone. Même si quelqu'un vole ton mot de passe, il ne peut pas entrer.</p><button data-mfaon>Activer la double authentification</button>`};
+/* ---------- Inscriptions (admin) : ouvertes avec un code de classe, ou fermées ---------- */
+// Code au hasard, tiré par le générateur « cryptographique » du navigateur (imprévisible), sans lettres ambiguës (O/0, I/1)
+const nouveauCode=()=>{const a='ABCDEFGHJKLMNPQRSTUVWXYZ23456789',v=crypto.getRandomValues(new Uint8Array(12));
+  return 'GCCD-'+[...v].map(x=>a[x%a.length]).join('').replace(/(.{4})(?=.)/g,'$1-')};
+const inscriptionCard=()=>{const r=adm?.inscription||{ouvert:false,code:''};
+  return `<div class="card" style="margin-top:16px"><h2>Inscriptions ✍️</h2>
+   <p class="m" style="margin:0 0 10px">${r.ouvert&&r.code?`🟢 <b>Ouvertes</b> avec le code <code>${esc(r.code)}</code>`:'🔒 <b>Fermées</b> : personne ne peut créer de compte.'}</p>
+   <form class="f" data-f="codeclasse"><input name="code" value="${esc(r.code||nouveauCode())}" pattern="[A-Za-z0-9\\-]{6,30}" maxlength="30" autocapitalize="characters" spellcheck="false" required><button>${r.ouvert?'Changer le code':'Ouvrir avec ce code'}</button></form>
+   <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px"><button class="ghost" data-nouveaucode>🎲 Nouveau code</button>${r.ouvert?'<button class="ghost" data-fermerinscr>Fermer les inscriptions</button>':''}</div>
+   <p class="m" style="color:var(--mute);font-size:13px;margin:10px 0 0">Donne le code à la classe de vive voix ou en privé. Ferme les inscriptions quand tout le monde a son compte. Un code différent pour chaque app.</p></div>`};
+const mfaCard=admin=>`<div class="card" style="margin-bottom:16px;text-align:left">${mfaCorps(admin)}</div>`;
+const mfaActiver=async()=>{
+  // on retire d'abord un essai précédent jamais terminé (sinon Supabase refuse d'en créer un autre)
+  try{const {data}=await sb.auth.mfa.listFactors();for(const f of (data.all||[]).filter(f=>f.status!=='verified'))await sb.auth.mfa.unenroll({factorId:f.id})}catch(e){}
+  const {data,error}=await sb.auth.mfa.enroll({factorType:'totp',friendlyName:'App BUT GC-CD '+new Date().toISOString().slice(0,16)});
+  if(error){toast('Erreur : '+error.message);return}
+  mfaInscr={id:data.id,qr:data.totp.qr_code,secret:data.totp.secret};render()};
+// Déconnexion : ici seulement, ou partout (tous les appareils connectés à ce compte)
+const deconnexion=async(partout)=>{try{if(!mfaAttente)await syncNow()}catch(e){}
+  try{await sb.auth.signOut(partout?{scope:'global'}:undefined)}catch(e){}
+  sbUser=null;isAdmin=null;adm=null;mfaAttente=false;adminMfa=false;mfaEtat=null;mfaInscr=null;await viderLocal();S.raw('_uid',null);buildNav();location.hash='';syncMsg='';
+  toast(partout?'Déconnecté de tous les appareils':'Déconnecté');render()};
 // Espace admin : visible seulement si le Worker confirme que tu es l'admin (ADMIN_ID)
-const apiBase=()=>(S.get('apiUrl',API0)||API0).replace(/\/+$/,'');
-const appelAdmin=async(chemin,corps)=>{const {data:{session}}=await sb.auth.getSession();
-  const r=await fetch(apiBase()+chemin,{method:corps?'POST':'GET',headers:{Authorization:'Bearer '+session.access_token,'Content-Type':'application/json'},body:corps?JSON.stringify(corps):undefined});
-  return {ok:r.ok,d:await r.json().catch(()=>({}))}};
+const apiBase=()=>API0.replace(/\/+$/,'');   // une seule adresse (celle autorisée dans la Content-Security-Policy)
+// TOUS les appels au Worker passent par ici : le jeton de connexion part à chaque fois
+const apiFetch=async(chemin,{methode,corps}={})=>{const {data:{session}}=await sb.auth.getSession();
+  if(!session)throw new Error('Connecte-toi d\'abord');
+  return fetch(apiBase()+chemin,{method:methode||(corps!==undefined?'POST':'GET'),headers:{Authorization:'Bearer '+session.access_token,...(corps!==undefined?{'Content-Type':'application/json'}:{})},body:corps!==undefined?JSON.stringify(corps):undefined})};
+const appelAdmin=async(chemin,corps)=>{const r=await apiFetch(chemin,{corps});return {ok:r.ok,status:r.status,d:await r.json().catch(()=>({}))}};
 // Est-ce le compte admin ? On garde la réponse sur l'appareil pour afficher le bon écran tout de suite, puis le Worker confirme.
 const checkAdmin=async()=>{if(!sbUser)return;const avant=isAdmin;
-  try{const {ok,d}=await appelAdmin('/api/admin/etat');isAdmin=ok;if(ok)adm=d}catch(e){if(isAdmin===null)isAdmin=false;if(!isAdmin)chargerAnnonces();return}
+  try{const {ok,d}=await appelAdmin('/api/admin/etat');isAdmin=ok;if(ok)adm=d;
+    // Compte admin, mais double authentification pas encore faite : on bloque tout tant qu'elle n'est pas active
+    adminMfa=!ok&&!!d.mfa;if(adminMfa){buildNav();render();return}}catch(e){if(isAdmin===null)isAdmin=false;if(!isAdmin)chargerAnnonces();return}
   S.raw('_admin',isAdmin?sbUser.id:null);if(isAdmin!==avant){buildNav();if(isAdmin&&!AV[location.hash.slice(1)])location.hash='#annonces';render()}else if(isAdmin)render();
   if(!isAdmin)chargerAnnonces()};
 const debutSession=user=>{isAdmin=S.get('_admin',null)===user.id?true:null;buildNav();checkAdmin()};
@@ -310,21 +382,40 @@ const erreurAuth=m=>/invalid login|invalid_credentials/i.test(m)?'E-mail ou mot 
   :/signups? (not allowed|disabled)/i.test(m)?'Les inscriptions sont fermées pour l\'instant : demande à l\'admin de l\'app'
   :/banned/i.test(m)?'Ce compte est désactivé : contacte l\'admin'
   :/rate limit|too many/i.test(m)?'Trop d\'essais, attends une minute'
-  :/password/i.test(m)?'Mot de passe refusé : 8 caractères minimum'
+  :/password/i.test(m)?'Mot de passe refusé : 10 caractères minimum'
   :/email/i.test(m)?'Adresse e-mail invalide':'Erreur : '+m;
-const login=async(email,password,create,prenom)=>{
-  const {data,error}=create?await sb.auth.signUp({email,password}):await sb.auth.signInWithPassword({email,password});
-  if(error){toast(erreurAuth(error.message));return}
-  if(create&&data.user&&!data.user.identities?.length){toast('Cette adresse a déjà un compte : clique sur « Se connecter »');return}
-  if(!data.session){toast('Compte créé, mais Supabase demande une confirmation par e-mail : désactive « Confirm email »');return}
-  await prendreCompte(data.user);sbUser=data.user;oubli=false;
-  if(create&&prenom)S.set('profil',{...profil(),prenom});
-  debutSession(data.user);toast(create?`Bienvenue${prenom?' '+prenom:''} 👋`:'Connecté ✓');location.hash='';render();syncNow();
+// Faut-il encore le code de sécurité ? (aal1 = mot de passe seul ; aal2 = mot de passe + code)
+const besoinCode=async()=>{try{const {data}=await sb.auth.mfa.getAuthenticatorAssuranceLevel();return data.nextLevel==='aal2'&&data.currentLevel!=='aal2'}catch(e){return false}};
+const apresConnexion=async(user,msg)=>{
+  if(await besoinCode()){mfaAttente=true;sbUser=user;render();return}
+  mfaAttente=false;await prendreCompte(user);sbUser=user;oubli=false;
+  debutSession(user);if(msg)toast(msg);location.hash='';render();syncNow();
 };
+// Inscription : passe par le Worker (code de la classe), puis connexion normale
+const login=async(email,password,create,prenom,code)=>{
+  if(create){
+    if(password.length<10){toast('Mot de passe : 10 caractères minimum');return}
+    let d={},r;
+    try{r=await fetch(apiBase()+'/api/inscription',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({email,password,code,prenom})});d=await r.json().catch(()=>({}))}
+    catch(e){toast('Serveur injoignable, réessaie');return}
+    if(!r.ok||d.erreur){toast(d.erreur||'Création du compte impossible');return}
+  }
+  const {data,error}=await sb.auth.signInWithPassword({email,password});
+  if(error){toast(erreurAuth(error.message));return}
+  if(create&&prenom)S.set('profil',{...profil(),prenom});
+  await apresConnexion(data.user,create?`Bienvenue${prenom?' '+prenom:''} 👋`:'Connecté ✓');
+};
+// Valide le code à 6 chiffres de l'appli d'authentification
+const validerCode=async code=>{
+  const {data:f,error:e1}=await sb.auth.mfa.listFactors();if(e1){toast('Erreur : '+e1.message);return false}
+  const facteur=(f.totp||[])[0];if(!facteur){toast('Aucune double authentification sur ce compte');return false}
+  const {error}=await sb.auth.mfa.challengeAndVerify({factorId:facteur.id,code});
+  if(error){toast(/invalid|expired/i.test(error.message)?'Code incorrect ou expiré':'Erreur : '+error.message);return false}
+  return true};
 const syncCard=()=>{
   if(!sb)return `<div class="card"><h2>Synchronisation</h2><p class="empty">${SB_URL.startsWith('__')?'Supabase pas encore configuré.':'Synchronisation indisponible ici (ouvre l\'app depuis ton site GitHub).'}</p></div>`;
   if(!sbUser)return `<div class="card"><h2>Synchronisation ☁</h2><p class="m" style="color:var(--mute);margin:0 0 12px">Connecte-toi pour retrouver tes notes, devoirs et guides sur iPhone et PC.</p>
-    <form class="f" data-f="login"><input name="email" type="email" autocomplete="email" placeholder="ton@email.fr" required><input name="pw" type="password" autocomplete="current-password" minlength="8" placeholder="Mot de passe (8 caractères min.)" required><button name="act" value="in">Se connecter</button><button name="act" value="up" class="ghost">Créer mon compte</button></form>
+    <form class="f" data-f="login"><input name="email" type="email" autocomplete="email" placeholder="ton@email.fr" required><input name="pw" type="password" autocomplete="current-password" minlength="10" placeholder="Mot de passe (10 caractères min.)" required><button name="act" value="in">Se connecter</button><button name="act" value="up" class="ghost">Créer mon compte</button></form>
     <p class="m" style="color:var(--mute);font-size:13px;margin:4px 0 0">Première fois : « Créer mon compte ». Ensuite : « Se connecter ».</p></div>`;
   const last=S.get('_sync',0);
   return `<div class="card"><h2>Synchronisation ☁</h2><div class="row"><span class="t">${esc(sbUser.email)}<div class="m">${syncing?'Synchronisation…':esc(syncMsg)||'Connecté'}${last?' · '+new Date(last).toLocaleTimeString('fr-FR',{hour:'2-digit',minute:'2-digit'}):''}</div></span><button class="ghost" data-syncnow style="min-height:36px;padding:0 12px">↻</button><button class="ghost" data-logout style="min-height:36px;padding:0 12px;font-size:14px">Déconnexion</button></div></div>`;
@@ -358,8 +449,8 @@ const disablePush=async()=>{
   pushOn=false;toast('Notifications désactivées');render();
 };
 const testPush=async()=>{
-  try{const {data:{session}}=await sb.auth.getSession();
-    const r=await fetch((S.get('apiUrl',API0)||API0).replace(/\/+$/,'')+'/api/notif-test',{method:'POST',headers:{Authorization:'Bearer '+session.access_token}});
+  try{
+    const r=await apiFetch('/api/notif-test',{methode:'POST'});
     const d=await r.json().catch(()=>({}));
     toast(r.ok?(d.envoye?'Notif envoyée, regarde ton écran 👀':'Aucun appareil abonné'):'Erreur : '+(d.erreur||r.status));
   }catch(e){toast('Erreur : '+(e.message||e))}
@@ -681,8 +772,7 @@ const envoyerImport=async()=>{
   if(!imp)return;const {r,fichier}=imp;
   sheetHtml('<h3>Envoi…</h3><p class="m" style="color:var(--mute)">Le Worker vérifie les cours</p>');
   try{const {data:{session}}=await sb.auth.getSession();
-    const res=await fetch(apiBase()+'/api/edt/import',{method:'POST',headers:{Authorization:'Bearer '+session.access_token,'Content-Type':'application/json'},
-      body:JSON.stringify({promo:r.promo,fichier,semaines:r.semaines,cours:r.cours.map(({grp,...c})=>c)})});
+    const res=await apiFetch('/api/edt/import',{corps:{promo:r.promo,fichier,semaines:r.semaines,cours:r.cours.map(({grp,...c})=>c)}});
     const d=await res.json().catch(()=>({}));if(!res.ok||d.erreur)throw new Error(d.erreur||'erreur '+res.status);
     imp=null;$('#sheet').classList.remove('on');
     toast(d.inchange?'Déjà à jour : ce PDF ne change rien ✓':`Importé ✓ ${d.semaines} semaine${d.semaines>1?'s':''}${d.prevenus?' · '+d.prevenus+' notif(s) envoyée(s)':''}`);
@@ -736,7 +826,7 @@ const hm=m=>`${pad(Math.floor(m/60))}:${pad(m%60)}`;
 // Le prochain « premier cours de la journée » à atteindre
 const cibleTrajet=()=>{const d=new Date(),today=isoDay(d),nm=d.getHours()*60+d.getMinutes();
   for(let k=0;k<=7;k++){const day=addD(today,k),l=coursDu(day);if(!l.length)continue;if(k===0&&toMin(l[0].debut)<=nm)continue;return {day,c:l[0]}}return null};
-const urlTrajet=(sens,day,heure,retour)=>{const t=trajetCfg(),a=retour?t.vers:t.de,b=retour?t.de:t.vers;return (S.get('apiUrl',API0)||API0).replace(/\/+$/,'')+`/api/trajet?de=${encodeURIComponent(a)}&vers=${encodeURIComponent(b)}&date=${day}&heure=${heure}&sens=${sens}`};
+const urlTrajet=(sens,day,heure,retour)=>{const t=trajetCfg(),a=retour?t.vers:t.de,b=retour?t.de:t.vers;return apiBase()+`/api/trajet?de=${encodeURIComponent(a)}&vers=${encodeURIComponent(b)}&date=${day}&heure=${heure}&sens=${sens}`};
 // Aller ou retour ? Avant (ou loin de) tes cours → aller ; pendant et jusqu'à 3 h après ton dernier cours → retour
 const modeAuto=()=>{const d=new Date(),nm=d.getHours()*60+d.getMinutes(),l=coursDu(isoDay(d));
   return l.length&&nm>=toMin(l[0].debut)-30&&nm<=toMin(l[l.length-1].fin)+180?'retour':'aller'};
@@ -744,7 +834,7 @@ const modeTrajet=()=>trajetMode==='auto'?modeAuto():trajetMode;
 const voieHtml=e=>e.voie?`<span class="voie">voie ${esc(e.voie)}</span>`:'';
 // Petit cache en mémoire : 1 min pour les départs en temps réel, 10 min pour « quand partir »
 const fetchTrajet=async u=>{const now=Date.now(),c=trajetRes[u];if(c&&now-c.t<(u.includes('sens=depart')?6e4:6e5))return c.d;
-  const r=await fetch(u),d=await r.json();if(!r.ok||d.erreur)throw new Error(d.erreur||r.status);trajetRes[u]={t:now,d};return d};
+  const r=await apiFetch(u.slice(apiBase().length)),d=await r.json();if(!r.ok||d.erreur)throw new Error(d.erreur||r.status);trajetRes[u]={t:now,d};return d};
 const badge=e=>`<span class="lg" style="background:${esc(e.couleur||'#1f2a33')};color:${esc(e.texte||'#fff')}">${esc(e.mode==='Bus'||e.mode==='RER'||e.mode==='Tramway'?e.mode.replace('Tramway','T')+' '+e.ligne:e.ligne)}</span>`;
 const alertesHtml=d=>(d.alertes||[]).map(a=>`<div class="alerte">⚠️ ${esc(a)}</div>`).join('');
 const etapesHtml=j=>j.etapes.map(e=>`<div class="row" style="padding:7px 0"><span class="time" style="width:100px">${esc(e.dep)}–${esc(e.arr)}</span><span class="t">${badge(e)}${voieHtml(e)}<div class="m">${esc(e.de)} → ${esc(e.a)}</div></span></div>`).join('')+`<p class="m" style="color:var(--mute);font-size:13px;margin:6px 0 0">Arrivée ${esc(j.arrivee.replace(':','h'))} · ${j.duree} min · ${j.corresp} correspondance${j.corresp>1?'s':''}</p>`;
@@ -799,7 +889,7 @@ V.moi=()=>{const p=profil();
   ${securiteCard()}
   ${trajetForm()}
   ${notifCard().replace('style="margin-top:16px"','style="margin-bottom:16px"')}
-  <div class="card"><h2>L'app</h2><p class="m" style="color:var(--mute);margin:0">App BUT GC-CD · v1.0 · réalisée par Djibrilla MAÏGA, sous la supervision de Youssouf MOHAMED YACOB FARIZ.<br>Basée sur l'App BUT R&amp;T et l'App BUT GEA, créées par Youssouf MOHAMED YACOB FARIZ.<br>Emploi du temps : PDF CELCAT de l'IUT, importé par la promo · Transports : Île-de-France Mobilités (PRIM).</p></div>`;
+  <div class="card"><h2>L'app</h2><p class="m" style="color:var(--mute);margin:0">App BUT GC-CD · v1.1 (sécurité, comme l'App BUT R&amp;T v1.8) · réalisée par Djibrilla MAÏGA, sous la supervision de Youssouf MOHAMED YACOB FARIZ.<br>Basée sur l'App BUT R&amp;T et l'App BUT GEA, créées par Youssouf MOHAMED YACOB FARIZ.<br>Emploi du temps : PDF CELCAT de l'IUT, importé par la promo · Transports : Île-de-France Mobilités (PRIM).</p></div>`;
 };
 /* ---------- Apparence ---------- */
 const themeCard=()=>{const t=themeChoisi();
@@ -1070,7 +1160,7 @@ const evoView=()=>{const o=objectifs();
 // L'app ne fait que CACHER ou MONTRER ce panneau. La vraie sécurité est dans le Worker :
 // chaque action admin est refusée si le jeton n'est pas celui du compte ADMIN_ID.
 const ADMIN_NAV=[['annonces','Annonces'],['infos','Infos EDT'],['biblio','Biblio'],['comptes','Comptes'],['stats','Stats']];
-let adm=null;                                     // données du tableau de bord (comptes, annonces, infos)
+let adm=null,diagRes=null;                        // données du tableau de bord (comptes, annonces, infos) ; résultat du diagnostic
 const AV={};
 const chargerAdmin=async()=>{try{const {ok,d}=await appelAdmin('/api/admin/etat');if(ok){adm=d;render()}else toast('Erreur : '+(d.erreur||'refusé'))}catch(e){toast('Worker injoignable')}};
 const actionAdmin=async(chemin,corps,msg)=>{const {ok,d}=await appelAdmin(chemin,corps);toast(ok?(typeof msg==='function'?msg(d):msg):'Erreur : '+(d.erreur||'refusé'));if(ok)await chargerAdmin();return ok};
@@ -1097,8 +1187,15 @@ AV.infos=()=>`${enteteAdmin('Infos <b>EDT</b> ℹ️','Un message collé sur un 
    ${(adm.edt||[]).length?'<button class="ghost" data-edtundo style="margin-top:12px">↩︎ Annuler le dernier import</button><p class="m" style="color:var(--mute);font-size:13px;margin:8px 0 0">En cas de mauvais PDF : remet la version d\'avant pour toute la promo.</p>':''}</div>`:''}${adm?`<div class="card"><h2>Infos à venir</h2>${adm.infos.map(i=>`<div class="row"><span class="time">${fmtD(i.date)}${i.debut?'<br>'+esc(i.debut):''}</span><span class="t">${esc(i.texte)}</span><button class="x" data-idel="${esc(i.id)}" aria-label="Supprimer">×</button></div>`).join('')||'<p class="empty">Aucune info en cours.</p>'}</div>`:''}`;
 AV.comptes=()=>`${enteteAdmin('<b>Comptes</b> 👥','Gère les comptes de l\'app')}${attente()}
   ${adm?`<div class="card" style="margin-bottom:16px"><h2>${eleves().length} compte${eleves().length>1?'s':''}</h2>${eleves().map(u=>`<div class="row"><span class="t">${esc(u.email)}<div class="m">vu ${quand(u.derniere)} · créé le ${fmtD((u.cree||'').slice(0,10))}</div><div class="m" style="margin-top:4px">${u.notifs?'<span class="tag cy">🔔 notifs</span> ':''}${u.desactive?'<span class="tag ds">désactivé</span>':''}</div></span><button class="ghost" style="flex:none;font-size:14px;padding:6px 12px" data-ban="${esc(u.email)}" data-actif="${u.desactive?1:0}">${u.desactive?'Réactiver':'Désactiver'}</button></div>`).join('')||'<p class="empty">Personne pour l\'instant.</p>'}</div>`:''}
-  <div class="card"><h2>Mot de passe provisoire</h2><form class="f" data-f="adminreset" style="grid-template-columns:1fr"><select name="email" required><option value="">Choisis le compte…</option>${eleves().map(u=>`<option>${esc(u.email)}</option>`).join('')}</select><input name="pw" type="text" minlength="8" placeholder="Mot de passe provisoire (8 caractères min.)" required><button>Réinitialiser</button></form>
-  <p class="m" style="color:var(--mute);font-size:13px;margin:0">Donne-le à la personne de vive voix, et dis-lui de le changer tout de suite dans Moi → Sécurité.</p></div>`;
+  <div class="card"><h2>Mot de passe provisoire</h2><form class="f" data-f="adminreset" style="grid-template-columns:1fr"><select name="email" required><option value="">Choisis le compte…</option>${eleves().map(u=>`<option>${esc(u.email)}</option>`).join('')}</select><input name="pw" type="text" minlength="10" placeholder="Mot de passe provisoire (10 caractères min.)" required><button>Réinitialiser</button></form>
+  <p class="m" style="color:var(--mute);font-size:13px;margin:0">Donne-le à la personne de vive voix, et dis-lui de le changer tout de suite dans Moi → Sécurité.</p></div>
+  ${adm?`<div class="card" style="margin-top:16px"><h2>Double authentification 🔒</h2><p class="m" style="color:var(--mute);margin:0 0 10px">Si quelqu'un a perdu son téléphone, tu peux retirer sa double authentification : il pourra se reconnecter avec son mot de passe, puis la réactiver.</p>
+   ${eleves().filter(u=>u.mfa).map(u=>`<div class="row"><span class="t">${esc(u.email)}</span><button class="ghost" data-mfareset="${esc(u.email)}" style="min-height:36px">Retirer</button></div>`).join('')||'<p class="empty">Aucun élève n\'a activé la double authentification.</p>'}</div>`:''}
+  ${adm?inscriptionCard():''}
+  ${sbUser?mfaCard(true):''}
+  <div class="card" style="margin-top:16px"><h2>Sécurité du compte admin</h2><button class="ghost" data-logoutall>Se déconnecter de tous les appareils</button></div>
+  <div class="card" style="margin-top:16px"><h2>Diagnostic du Worker 🩺</h2><button class="ghost" data-diag>Vérifier la configuration</button>
+   ${diagRes?`<dl class="res" style="font-size:13px;margin-top:12px">${Object.entries(diagRes).map(([k,v])=>`<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join('')}</dl>`:''}</div>`;
 AV.stats=()=>{if(!adm)return enteteAdmin('<b>Statistiques</b> 📊','')+attente();
   const us=eleves(),il7=Date.now()-7*864e5,lundi=mondayOf(isoDay(new Date()));
   const actifs=us.filter(u=>u.derniere&&Date.parse(u.derniere)>il7).length,notifs=us.filter(u=>u.notifs).length,nouveaux=us.filter(u=>(u.cree||'').slice(0,10)>=lundi).length;
@@ -1115,7 +1212,7 @@ const nonLues=()=>{const lu=S.get('annLu','');return annonces().filter(a=>a.crea
 const infosDu=d=>S.get('edtInfos',[]).filter(x=>x.date===d);
 const infoHtml=(i,jour)=>`<div class="info">ℹ️ ${jour?`<b>${fmtD(i.date)}${i.debut?' · '+esc(i.debut):''}</b> · `:i.debut?`<b>${esc(i.debut)}</b> · `:''}${esc(i.texte)}</div>`;
 const majBadge=()=>{const a=document.querySelector('#nav a[data-k=moi]');if(a)a.classList.toggle('dot',!isAdmin&&nonLues().length>0)};
-const chargerAnnonces=async()=>{
+const chargerAnnonces=async()=>{if(mfaAttente)return;
   if(!sb||!sbUser||isAdmin||navigator.onLine===false)return;
   try{const avant=JSON.stringify([annonces(),S.get('edtInfos',[])]);
     const [a,i]=await Promise.all([sb.from('annonces').select('id,titre,texte,created_at').order('created_at',{ascending:false}).limit(20),
@@ -1154,7 +1251,9 @@ delete V.reseau; // les outils réseau (calcul IP, VLSM…) servent en R&T, pas 
 
 /* ---------- Rendu + routage ---------- */
 const render=()=>{
-  if(doitSeConnecter()){document.body.classList.add('gate');$('#view').innerHTML=recovery?vNouveauMdp():vLogin();return}
+  if(doitSeConnecter()){document.body.classList.add('gate');$('#view').innerHTML=mfaAttente?vCodeMfa():recovery?vNouveauMdp():vLogin();return}
+  // Compte admin sans double authentification : rien d'autre n'est accessible tant qu'elle n'est pas activée
+  if(adminMfa){document.body.classList.add('gate');$('#view').innerHTML=`<div class="login">${LOGO_SVG}<h1 style="margin-top:18px">Espace <b>admin</b></h1><p class="sub">La double authentification est obligatoire pour le compte admin</p>${mfaCard(true)}<div class="bascule"><button class="ghost" data-logout>← Se déconnecter</button></div></div>`;return}
   document.body.classList.remove('gate');
   let k=location.hash.slice(1);
   if(isAdmin){if(!AV[k])k='annonces';$('#view').innerHTML=AV[k]();document.querySelectorAll('#nav a').forEach(a=>a.classList.toggle('on',a.dataset.k===k));return}
@@ -1308,7 +1407,7 @@ let quizTexte={id:null,t:''};
 const genererQuiz=async(texte,titre,module,nb)=>{
   if(quizBusy)return;quizBusy=true;render();
   try{const {data:{session}}=await sb.auth.getSession();
-    const r=await fetch(apiBase()+'/api/quiz',{method:'POST',headers:{Authorization:'Bearer '+session.access_token,'Content-Type':'application/json'},body:JSON.stringify({texte,titre,nb})});
+    const r=await apiFetch('/api/quiz',{corps:{texte,titre,nb}});
     const d=await r.json().catch(()=>({}));
     if(!r.ok){toast(d.erreur||'Erreur '+r.status);return}
     const q={id:uid(),titre,module:module||'Autre',source:'ia',cree:isoDay(new Date()),questions:d.questions,essais:[]};
@@ -1376,7 +1475,7 @@ const profEnvoyer=async question=>{
     if(profDoc){const m=S.get('pdfmeta',[]).find(p=>p.id===profDoc);titre=m?m.name.replace(/\.pdf$/i,''):'';
       try{texte=await texteDe(profDoc)}catch(e){toast('Impossible de lire ce PDF : je réponds sans le cours')}}
     const {data:{session}}=await sb.auth.getSession();
-    const r=await fetch(apiBase()+'/api/prof',{method:'POST',headers:{Authorization:'Bearer '+session.access_token,'Content-Type':'application/json'},body:JSON.stringify({texte,titre,historique:hist.slice(-8)})});
+    const r=await apiFetch('/api/prof',{corps:{texte,titre,historique:hist.slice(-8)}});
     const d=await r.json().catch(()=>({}));
     if(!r.ok){toast(d.erreur||'Erreur '+r.status);S.raw('profChat',hist.slice(0,-1));return}
     S.raw('profChat',[...hist,{role:'assistant',content:d.reponse}].slice(-30));
@@ -1467,14 +1566,19 @@ document.addEventListener('submit',async e=>{
   if(k==='login'||k==='signup'){if(!sb){toast('Connexion en cours de chargement, réessaie dans 2 s');return}
     if(k==='signup'&&d.pw!==d.pw2){toast('Les deux mots de passe sont différents');return}
     const b=f.querySelector('button:not([type=button])');b.disabled=true;b.textContent='Patiente…';
-    await login(d.email.trim(),d.pw,k==='signup',(d.prenom||'').trim());if(b.isConnected){b.disabled=false;b.textContent=k==='signup'?'Créer mon compte':'Se connecter'}return}
+    await login(d.email.trim(),d.pw,k==='signup',(d.prenom||'').trim(),(d.code||'').trim());if(b.isConnected){b.disabled=false;b.textContent=k==='signup'?'Créer mon compte':'Se connecter'}return}
   if(k==='reset'){const {error}=await sb.auth.resetPasswordForEmail(d.email.trim(),{redirectTo:location.origin+location.pathname});toast(error?'Erreur : '+error.message:'Si ce compte existe, un e-mail est parti ✉');return}
+  if(k==='codeclasse'){const code=d.code.trim().toUpperCase();if(!/^[A-Z0-9-]{6,30}$/.test(code))return toast('Code : 6 à 30 caractères (lettres, chiffres, tirets)');
+    return actionAdmin('/api/admin/inscription',{ouvert:true,code},'Inscriptions ouvertes avec ce code ✓')}
+  if(k==='mfacode'){if(await validerCode(d.code.trim())){mfaAttente=false;const {data:{user}}=await sb.auth.getUser();await apresConnexion(user,'Connecté ✓')}return}
+  if(k==='mfaactiver'){const {error}=await sb.auth.mfa.challengeAndVerify({factorId:mfaInscr.id,code:d.code.trim()});
+    if(error){toast(/invalid|expired/i.test(error.message)?'Code incorrect ou expiré, réessaie':'Erreur : '+error.message);return}
+    mfaInscr=null;mfaEtat=null;toast('Double authentification activée ✓');if(adminMfa){adminMfa=false;checkAdmin()}return render()}
   if(k==='newpw'){if(await changerMdp(d.pw,d.pw2)){recovery=false;history.replaceState(null,'',location.pathname);render()}return}
   if(k==='chpw'){if(await changerMdp(d.pw,d.pw2))f.reset();return}
   if(k==='annonce'){if(await actionAdmin('/api/admin/annonce',{titre:d.titre,texte:d.texte,email:d.email||null},r=>`Annonce envoyée ✓ (${r.notifies} notif${r.notifies>1?'s':''})`))f.reset();return}
   if(k==='info'){if(await actionAdmin('/api/admin/info',{date:d.date,debut:d.debut,texte:d.texte,notif:!!d.notif},r=>`Info publiée ✓${d.notif?` (${r.notifies} notif${r.notifies>1?'s':''})`:''}`))f.reset();return}
   if(k==='adminreset'){const {ok,d:r}=await appelAdmin('/api/admin/reset',{email:d.email.trim(),password:d.pw});toast(ok?'Mot de passe provisoire enregistré ✓':'Erreur : '+(r.erreur||'refusé'));if(ok)f.reset();return}
-  if(k==='api'){S.set('apiUrl',d.url.trim());return loadEdt()}
   if(k==='ip')return calcIp(d.ip);
   if(k==='conv')return conv(d.v,+d.b);
   if(k==='vlsm')return calcVlsm(d.base,d.list);
@@ -1576,7 +1680,16 @@ document.addEventListener('click',async e=>{
   if(t.dataset.pushtest!==undefined)return testPush();
   if(t.dataset.pref){S.set('notifPrefs',{cours:true,ds:true,dev:true,...S.get('notifPrefs',{}),[t.dataset.pref]:t.checked});return}
   if(t.dataset.syncnow!==undefined)return syncNow();
-  if(t.dataset.logout!==undefined){await syncNow();await sb.auth.signOut();sbUser=null;isAdmin=null;adm=null;await viderLocal();S.raw('_uid',null);buildNav();location.hash='';syncMsg='';toast('Déconnecté');return render()}
+  if(t.dataset.logout!==undefined)return deconnexion(false);
+  if(t.dataset.logoutall!==undefined){if(confirm('Se déconnecter sur TOUS les appareils (téléphone, PC…) ?'))return deconnexion(true);return}
+  if(t.dataset.mfaon!==undefined)return mfaActiver();
+  if(t.dataset.mfaannule!==undefined){const id=mfaInscr?.id;mfaInscr=null;if(id)sb.auth.mfa.unenroll({factorId:id}).catch(()=>{});return render()}
+  if(t.dataset.mfaoff!==undefined){if(!confirm('Désactiver la double authentification ? Ton compte ne sera plus protégé que par le mot de passe.'))return;
+    const {error}=await sb.auth.mfa.unenroll({factorId:mfaEtat.id});toast(error?'Erreur : '+error.message:'Double authentification désactivée');mfaEtat=null;return render()}
+  if(t.dataset.nouveaucode!==undefined){const i=document.querySelector('form[data-f=codeclasse] input[name=code]');if(i)i.value=nouveauCode();return}
+  if(t.dataset.fermerinscr!==undefined){if(confirm('Fermer les inscriptions ? Plus personne ne pourra créer de compte.'))return actionAdmin('/api/admin/inscription',{ouvert:false},'Inscriptions fermées 🔒');return}
+  if(t.dataset.diag!==undefined){const {ok,d}=await appelAdmin('/api/diag');diagRes=ok?d:{erreur:d.erreur||'refusé'};return render()}
+  if(t.dataset.mfareset){if(!confirm('Retirer la double authentification de '+t.dataset.mfareset+' ? (téléphone perdu)'))return;return actionAdmin('/api/admin/mfa-reset',{email:t.dataset.mfareset},'Double authentification retirée ✓')}
   if(t.dataset.themeSet){S.raw('theme',t.dataset.themeSet);appliquerTheme();return render()}
   if(t.dataset.sync!==undefined)return loadEdt(true);
   if(t.dataset.impok!==undefined)return envoyerImport();

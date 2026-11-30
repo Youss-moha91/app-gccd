@@ -4,7 +4,7 @@
 //  Il garde une copie des fichiers de l'app pour qu'elle s'ouvre
 //  même sans réseau.
 // ============================================================
-const CACHE = 'app-but-gccd-v2'; // change ce nom pour forcer une remise à zéro du cache
+const CACHE = 'app-but-gccd-v4'; // change ce nom pour forcer une remise à zéro du cache
 const SHELL = ['./', './index.html', './manifest.webmanifest', './icon-192.png', './icon-512.png', './apple-touch-icon.png'];
 
 // 1) Installation : on range les fichiers de base dans le cache
@@ -24,7 +24,7 @@ self.addEventListener('activate', e => {
 
 // Réseau avec une limite de temps : si le Wi-Fi rame, on n'attend pas indéfiniment
 const fetchTimeout = (req, ms) => Promise.race([
-  fetch(req),
+  fetch(req, { cache: 'no-store' }),   // la page toujours fraîche (GitHub Pages garde sinon 10 min de cache)
   new Promise((_, ko) => setTimeout(() => ko(new Error('timeout')), ms))
 ]);
 
